@@ -5,10 +5,16 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const apiPricesModuleUrl = pathToFileURL(path.join(__dirname, 'api', 'prices.js')).href
+const apiModuleUrl = (file) => pathToFileURL(path.join(__dirname, 'api', file)).href
+
+/** Dev-only routes for the Vercel functions in api/: path → [module, export]. */
+const DEV_API_ROUTES = {
+  '/api/prices': [apiModuleUrl('prices.js'), 'sendPricesHttpResponse'],
+  '/api/lookup': [apiModuleUrl('lookup.js'), 'sendLookupHttpResponse'],
+}
 
 /**
- * Dev: handle GET /api/prices before Vite html fallback rewrites SPA routes.
+ * Dev: handle GET /api/prices and /api/lookup before Vite html fallback rewrites SPA routes.
  * stack.unshift runs this first. Browsers must send Accept: application/json (not the fetch default that looks like a wildcard for HTML).
  */
 function pricesApiDevPlugin() {
@@ -24,15 +30,16 @@ function pricesApiDevPlugin() {
           next()
           return
         }
-        if (pathname !== '/api/prices') {
+        const route = DEV_API_ROUTES[pathname]
+        if (!route) {
           next()
           return
         }
         try {
-          const mod = await import(apiPricesModuleUrl)
-          await mod.sendPricesHttpResponse(req, res)
+          const mod = await import(route[0])
+          await mod[route[1]](req, res)
         } catch (e) {
-          console.error('[vite] /api/prices handler failed:', e)
+          console.error(`[vite] ${pathname} handler failed:`, e)
           if (!res.headersSent) {
             res.statusCode = 500
             res.setHeader('Content-Type', 'text/plain; charset=utf-8')

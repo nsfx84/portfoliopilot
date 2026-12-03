@@ -8,6 +8,9 @@ import {
   TRADE_MARKETS,
   validateTrade,
 } from '../../lib/manualTrades.js'
+import { lookupTicker, marketForLookup, nameForLookup } from '../../lib/tickerLookup.js'
+
+const LOOKUP_DEBOUNCE_MS = 300
 
 const inputClass =
   'w-full rounded-lg border border-slate-600 bg-slate-900/80 px-3 py-2 text-sm text-white outline-none ring-slate-600 placeholder:text-slate-600 focus:border-sky-500/50 focus:ring-2 focus:ring-sky-500/40'
@@ -17,6 +20,20 @@ const inputErrorClass =
 
 const labelClass =
   'mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-500'
+
+function Spinner() {
+  return (
+    <svg
+      className="h-3 w-3 animate-spin text-sky-400"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" className="opacity-25" />
+      <path d="M22 12a10 10 0 0 0-10-10" stroke="currentColor" strokeWidth="4" strokeLinecap="round" />
+    </svg>
+  )
+}
 
 function FieldError({ message }) {
   if (!message) return null
@@ -35,6 +52,7 @@ function FieldError({ message }) {
  *   submitting?: boolean,
  *   idPrefix?: string,
  *   footer?: import('react').ReactNode,
+ *   autoLookup?: boolean,
  * }} props
  */
 export function TradeForm({
@@ -46,6 +64,7 @@ export function TradeForm({
   submitting = false,
   idPrefix = 'trade',
   footer = null,
+  autoLookup = false,
 }) {
   const [errors, setErrors] = useState({})
   const [fxStatus, setFxStatus] = useState('')
@@ -53,6 +72,31 @@ export function TradeForm({
   // Tracks the currency whose live rate we have already auto-filled, so a user
   // override is never clobbered by a re-render.
   const autoFilledFor = useRef(null)
+
+  // Ticker auto-lookup (Name + Market). The miss hint is keyed to the ticker it
+  // was for, so it disappears as soon as the ticker changes.
+  const [lookupLoading, setLookupLoading] = useState(false)
+  const [lookupMissFor, setLookupMissFor] = useState(null)
+  const lookupTimer = useRef(null)
+  const lookupAbort = useRef(null)
+  // True once the user picks a market themselves; lookups then leave it alone.
+  const marketTouched = useRef(false)
+
+  const cancelLookup = useCallback(() => {
+    clearTimeout(lookupTimer.current)
+    lookupTimer.current = null
+    lookupAbort.current?.abort()
+    lookupAbort.current = null
+    setLookupLoading(false)
+  }, [])
+
+  useEffect(() => cancelLookup, [cancelLookup])
+
+  // The page clears the form after a successful add: start the next trade with
+  // the market eligible for auto-fill again.
+  useEffect(() => {
+    if (!value.ticker) marketTouched.current = false
+  }, [value.ticker])
 
   const setField = useCallback(
     (field, next) => {
@@ -113,7 +157,60 @@ export function TradeForm({
     loadLiveFx(ccy, { overwrite: blank })
   }, [value.currency, value.fxRate, loadLiveFx])
 
+  async function runLookup(ticker) {
+    const ctrl = new AbortController()
+    lookupAbort.current = ctrl
+    setLookupLoading(true)
+    setLookupMissFor(null)
+    try {
+      const result = await lookupTicker(ticker, { signal: ctrl.signal })
+      if (ctrl.signal.aborted) return
+      if (!result) {
+        setLookupMissFor(ticker)
+        return
+      }
+      const name = nameForLookup(result)
+      const market = marketTouched.current ? null : marketForLookup(result)
+      onChange((prev) => {
+        // The user moved on to another ticker while this was in flight.
+        if (String(prev.ticker ?? '').trim().toUpperCase() !== ticker) return prev
+        let next = prev
+        if (name && !String(prev.name ?? '').trim()) next = { ...next, name }
+        if (market && market !== prev.market) {
+          next = { ...next, market, currency: defaultCurrencyForMarket(market) }
+        }
+        return next
+      })
+    } catch (err) {
+      if (ctrl.signal.aborted || err?.name === 'AbortError') return
+      setLookupMissFor(ticker)
+    } finally {
+      if (lookupAbort.current === ctrl) {
+        lookupAbort.current = null
+        setLookupLoading(false)
+      }
+    }
+  }
+
+  function handleTickerBlur() {
+    if (!autoLookup) return
+    cancelLookup()
+    const ticker = String(value.ticker ?? '').trim().toUpperCase()
+    if (!ticker) return
+    lookupTimer.current = setTimeout(() => {
+      lookupTimer.current = null
+      runLookup(ticker)
+    }, LOOKUP_DEBOUNCE_MS)
+  }
+
+  function handleTickerFocus() {
+    // Back in the field within the debounce window: the user is still typing.
+    clearTimeout(lookupTimer.current)
+    lookupTimer.current = null
+  }
+
   function handleMarketChange(market) {
+    marketTouched.current = true
     const nextCurrency = defaultCurrencyForMarket(market)
     onChange({ ...value, market, currency: nextCurrency })
   }
@@ -130,6 +227,9 @@ export function TradeForm({
     setErrors({})
     setFxStatus('')
     autoFilledFor.current = null
+    marketTouched.current = false
+    cancelLookup()
+    setLookupMissFor(null)
     onReset?.()
   }
 
@@ -194,6 +294,8 @@ export function TradeForm({
             type="text"
             value={value.ticker}
             onChange={(e) => setField('ticker', e.target.value.toUpperCase())}
+            onBlur={handleTickerBlur}
+            onFocus={handleTickerFocus}
             autoCapitalize="characters"
             spellCheck={false}
             placeholder="STRC"
@@ -222,17 +324,31 @@ export function TradeForm({
         </div>
 
         <div className="sm:col-span-2">
-          <label htmlFor={id('name')} className={labelClass}>
-            Name <span className="normal-case text-slate-600">(recommended)</span>
+          <label htmlFor={id('name')} className={`${labelClass} flex items-center gap-2`}>
+            <span>
+              Name <span className="normal-case text-slate-600">(recommended)</span>
+            </span>
+            {lookupLoading ? (
+              <span className="inline-flex items-center">
+                <Spinner />
+                <span className="sr-only">Looking up ticker…</span>
+              </span>
+            ) : null}
           </label>
           <input
             id={id('name')}
             type="text"
             value={value.name}
-            onChange={(e) => setField('name', e.target.value)}
+            onChange={(e) => {
+              setLookupMissFor(null)
+              setField('name', e.target.value)
+            }}
             placeholder="Strategy Inc."
             className={inputClass}
           />
+          {lookupMissFor && lookupMissFor === String(value.ticker ?? '').trim().toUpperCase() ? (
+            <p className="mt-1 text-xs text-slate-500">No match — enter manually.</p>
+          ) : null}
         </div>
 
         <div>

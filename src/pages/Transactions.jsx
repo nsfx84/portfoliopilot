@@ -449,6 +449,7 @@ export function Transactions() {
           <div className="border-t border-slate-700/80 px-6 py-6">
             <TradeForm
               idPrefix="add-trade"
+              autoLookup
               value={addForm}
               onChange={setAddForm}
               onSubmit={handleAdd}

@@ -2,7 +2,7 @@ import YahooFinance from 'yahoo-finance2'
 const yahooFinance = new YahooFinance()
 
 /** Base symbol (e.g. BTC) → CoinGecko id (OTHER / CRYPTO / -USD pairs) */
-const CRYPTO_SYMBOL_TO_ID = {
+export const CRYPTO_SYMBOL_TO_ID = {
   BTC: 'bitcoin',
   ETH: 'ethereum',
   XRP: 'ripple',
